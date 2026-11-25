@@ -179,6 +179,31 @@ defined:
         PKG_COPYRIGHT_PATH: |
             jsoncpp:AUTHORS
 
+``PKG_CPE`` (mandatory for new recipes that download source code)
+    The `Common Platform Enumeration (CPE)
+    <https://nvd.nist.gov/products/cpe>`_ of the package. Set this variable to
+    ``UNKNOWN`` if you checked the CPE dictionary and found no matching entry.
+    An omitted value indicates that the recipe has not been checked. In both
+    cases, the fallback for SBOM generation is::
+
+        cpe:2.3:a:*:%NAME%:%PKG_VERSION%:*:*:*:*:*:*:*
+
+    During SBOM generation, ``%NAME%`` expands to the recipe's base name
+    (``bar`` for ``recipes/foo/bar.yaml``) and ``%PKG_VERSION%`` expands to
+    the value of ``PKG_VERSION``.
+
+    Supply a space-separated list of ``field:value`` pairs to override fields
+    of the fallback CPE. Use CPE field names such as ``part``, ``vendor``,
+    ``product`` and ``version``. Fields left out retain their fallback values.
+    For example, JsonCpp only needs a vendor override::
+
+        PKG_CPE: vendor:%NAME%_project
+
+    You can also supply a full CPE 2.3 string and use ``%PKG_VERSION%`` in the
+    version field. For example, glibc can be written as::
+
+        PKG_CPE: "cpe:2.3:a:gnu:glibc:%PKG_VERSION%:*:*:*:*:*:*:*"
+
 Declaring configuration variables
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
