@@ -116,6 +116,8 @@ defined:
     version number, like untagged git commits, a sensible version string should
     still be used e.g., ``v0.25.0-4-gee29e75c``.
 
+    The value SHOULD NOT use Bob string substitution.
+
 ``PKG_LICENSE`` (mandatory)
     The license of the package as `SPDX License Identifier
     <https://spdx.org/licenses/>`_. Must be present when the recipe downloads a
