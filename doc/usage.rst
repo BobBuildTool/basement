@@ -856,3 +856,78 @@ The following tools can be used by naming them in
 They are provided by default by the ``basement::rootrecipe`` class. Usually,
 these tools are picked up automatically by the respective classes and it is not
 necessary to name them explicitly.
+
+.. _usage-sbom:
+
+Software bill of materials (SBOM)
+---------------------------------
+
+The ``devel::bob-sbom`` recipe provides a tool for exporting SPDX 2.3 JSON
+and CycloneDX 1.6 JSON from a firmware package audit. Recipe integration
+requires Bob 1.3.1.dev155 or later and enabled audit generation. The exporter
+requires Python 3.9 or later and the firmware audit file. In recipes,
+``bob-sbom`` pulls in the ``python3`` build tool through ``dependTools``.
+The consuming recipe must have a ``python3`` provider in scope, as provided
+by ``basement::rootrecipe``.
+
+Collecting the firmware inventory
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Add the ``bob-sbom`` tool to the build step that assembles the image. Pass
+the workspace of each dependency that contributes to the image and attach the
+resulting inventory to the build audit. For example, a firmware recipe that
+packages a kernel and a root filesystem could use the following fragment.
+
+.. code-block:: yaml
+
+    depends:
+        - kernel
+        - rootfs
+        - name: devel::bob-sbom
+          use: [tools]
+    buildTools: [bob-sbom]
+    buildAuditFiles:
+        SBOM_INVENTORY: sbom.json
+    buildScript: |
+        bob-sbom collect --require-inventory "${BOB_DEP_PATHS[rootfs]:-}" \
+            --component "${BOB_DEP_PATHS[kernel]:-}" \
+            --component "${BOB_DEP_PATHS[rootfs]:-}" \
+            --output sbom.json -- "${@:2}"
+
+.. note::
+
+    The audit-file key must be named ``SBOM_INVENTORY``. The tool looks up
+    that exact key in the audit. The filename, such as ``sbom.json``, can be
+    chosen by the recipe and must match the collector's output path.
+
+The rootfs recipe uses the same collector with the workspaces of the packages it
+installs and stores its own ``SBOM_INVENTORY`` through ``buildAuditFiles``.
+This records installed packages even when their dependencies are private to
+the rootfs. The firmware audit carries the rootfs audit and its inventory
+among its transitive records. Cross-toolchain and libc recipes also record
+which toolchain supplied an extracted runtime and which package produced it.
+
+Use the documented ``PKG_*`` variables in ``metaEnvironment``. Packages
+with their own SCM checkout require ``PKG_VERSION`` and ``PKG_LICENSE``.
+Assemblies such as the rootfs can omit these fields. See
+``contrib/sbom/test-recipes`` for a complete example.
+
+Exporting an SBOM
+~~~~~~~~~~~~~~~~~
+
+After building the firmware package, find its package workspace with
+``bob query-path --fail -f '{dist}' firmware``. The package audit is named
+``audit.json.gz`` in the workspace's parent directory. Run the exporter
+from the basement checkout, using the path to that audit.
+
+.. code-block:: bash
+
+    contrib/sbom/tool/bob-sbom export --format spdx \
+        --output firmware.spdx.json /path/to/firmware/audit.json.gz
+    contrib/sbom/tool/bob-sbom export --format cyclonedx \
+        --output firmware.cdx.json /path/to/firmware/audit.json.gz
+
+Both commands can use the same audit, including a copy stored outside the
+original build tree. By default the SBOM lists the firmware and its shipped
+contents. Add ``--include-host-tools`` to either command to include build
+tools, their inputs and their relationships to the shipped packages.
