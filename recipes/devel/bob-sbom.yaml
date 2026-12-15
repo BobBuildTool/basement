@@ -1,0 +1,7 @@
+packageScript: |
+    install -m 755 $<@../../contrib/sbom/tool/bob-sbom@> bob-sbom
+
+provideTools:
+    bob-sbom:
+        path: "."
+        dependTools: [python3]

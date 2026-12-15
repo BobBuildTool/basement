@@ -1,0 +1,4 @@
+cyclonedx-python-lib[json-validation]>=11,<12
+jsonschema>=4.25,<5
+pyshacl>=0.30,<1
+rdflib>=7,<8
