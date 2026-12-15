@@ -1,0 +1,17 @@
+metaEnvironment:
+    PKG_SUMMARY: "Extracted C runtime with GCC support libraries"
+depends:
+    - name: cross-toolchain
+      use: [tools]
+    - name: devel::bob-sbom
+      use: [tools]
+buildTools: [target-toolchain, bob-sbom]
+buildAuditFiles:
+    SBOM_INVENTORY: sbom.json
+buildScript: |
+    echo "Build libc-runtime"
+    bob-sbom runtime --payload libc --payload gcc-runtime --provider target-toolchain --output sbom.json
+packageScript: |
+    echo "Package libc-runtime"
+    mkdir -p lib
+    printf '#!/bin/sh\necho libc-runtime\n' > lib/libgcc_s.so.1

@@ -1,0 +1,18 @@
+metaEnvironment:
+    PKG_SUMMARY: "Second example application for the firmware SBOM fixture"
+    PKG_VERSION: "1.0.0"
+    PKG_LICENSE: "MIT"
+checkoutSCM:
+    scm: import
+    url: ../source
+    recipeRelative: True
+depends:
+    - libexample-dev
+    - libexample-tgt
+provideDeps: [libexample-tgt]
+buildScript: |
+    echo "Build example-app2"
+packageScript: |
+    echo "Package example-app2"
+    mkdir -p bin
+    printf '#!/bin/sh\necho example-app2\n' > bin/example-app2

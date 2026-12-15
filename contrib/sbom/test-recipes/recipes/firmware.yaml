@@ -1,0 +1,24 @@
+metaEnvironment:
+    PKG_SUMMARY: "amd64 firmware image"
+root: True
+depends:
+    - name: host-python
+      use: [tools]
+      forward: True
+    - kernel
+    - rootfs
+    - name: devel::bob-sbom
+      use: [tools]
+buildTools: [bob-sbom]
+buildAuditFiles:
+    SBOM_INVENTORY: sbom.json
+buildScript: |
+    echo "Build firmware"
+    mkdir -p delivery
+    cp "${BOB_DEP_PATHS[rootfs]}/rootfs.tar" "${BOB_DEP_PATHS[kernel]}/bzImage" delivery/
+    bob-sbom collect --staging-root "$PWD/delivery" --require-inventory "${BOB_DEP_PATHS[rootfs]:-}" \
+        --component "${BOB_DEP_PATHS[rootfs]:-}" \
+        --component "${BOB_DEP_PATHS[kernel]:-}" --output sbom.json -- "${@:2}"
+packageScript: |
+    echo "Package firmware"
+    cp "$1"/delivery/* .

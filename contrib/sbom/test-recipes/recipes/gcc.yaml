@@ -1,0 +1,13 @@
+metaEnvironment:
+    PKG_CPE: "vendor:gnu"
+    PKG_SUMMARY: "GNU compiler and C++ runtime"
+    PKG_VERSION: "14.3.0"
+    PKG_LICENSE: "GPL-3.0-or-later"
+checkoutSCM:
+    scm: import
+    url: ../source
+    recipeRelative: True
+buildScript: |
+    echo "Build gcc"
+packageScript: |
+    echo "Package gcc"

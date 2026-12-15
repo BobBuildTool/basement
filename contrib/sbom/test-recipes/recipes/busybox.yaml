@@ -1,0 +1,16 @@
+metaEnvironment:
+    PKG_SUMMARY: "Embedded Linux utilities"
+    PKG_VERSION: "1.37.0"
+    PKG_LICENSE: "GPL-2.0-only"
+checkoutSCM:
+    scm: url
+    url: https://busybox.net/downloads/busybox-1.37.0.tar.bz2
+    digestSHA256: 3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4
+    extract: False
+buildScript: |
+    echo "Build busybox"
+packageScript: |
+    echo "Package busybox"
+    mkdir -p bin
+    printf '#!/bin/sh\necho busybox\n' > bin/busybox
+    ln -s busybox bin/sh

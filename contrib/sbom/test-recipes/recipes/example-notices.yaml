@@ -1,0 +1,22 @@
+inherit: [licenses]
+
+metaEnvironment:
+    PKG_SUMMARY: "Fixture with file-based license and copyright notices"
+    PKG_VERSION: "1.0"
+    PKG_LICENSE: "LicenseRef-example"
+    PKG_LICENSE_PATH: |
+        example:COPYING
+    PKG_COPYRIGHT: "CopyrightRef-authors"
+    PKG_COPYRIGHT_PATH: |
+        authors:AUTHORS
+
+checkoutSCM:
+    scm: import
+    url: example-notices
+    recipeRelative: True
+
+buildScript: |
+    echo "Build example-notices"
+
+packageScript: |
+    echo "Package example-notices"

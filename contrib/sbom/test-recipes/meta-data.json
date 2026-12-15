@@ -1,0 +1,25 @@
+{
+  "creator": {
+    "name": "Example Firmware Team",
+    "email": "sbom@example.org"
+  },
+  "components": {
+    "firmware": {
+      "creator": {"email": "firmware@example.org"},
+      "version": "1.0",
+      "logical": true,
+      "distributionLicense": "MIT"
+    },
+    "libc-runtime": {
+      "distributionLicense": "LGPL-2.1-or-later AND (GPL-3.0-or-later WITH GCC-exception-3.1)"
+    }
+  },
+  "externalComponents": {
+    "provided-lib": {
+      "name": "provided-lib",
+      "version": "2",
+      "creator": {"email": "libraries@example.org"},
+      "purl": "pkg:generic/provided-lib@2"
+    }
+  }
+}

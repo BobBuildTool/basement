@@ -1,0 +1,26 @@
+metaEnvironment:
+    PKG_SUMMARY: "Assembled cross-toolchain"
+depends:
+    - gcc
+    - libc
+    - name: devel::bob-sbom
+      use: [tools]
+packageDepends: True
+packageTools: [bob-sbom]
+packageAuditFiles:
+    SBOM_INVENTORY: sbom.json
+provideTools:
+    target-toolchain: "."
+buildScript: |
+    echo "Build cross-toolchain"
+packageScript: |
+    echo "Package cross-toolchain"
+    gccWorkspace=${BOB_DEP_PATHS[gcc]}
+    libcWorkspace=${BOB_DEP_PATHS[libc]}
+    bob-sbom collect --assembly \
+        --component "$gccWorkspace" --component "$libcWorkspace" \
+        --payload-source libstdc++ "$gccWorkspace" \
+        --payload-source gcc-runtime "$gccWorkspace" \
+        --payload-source libgomp "$gccWorkspace" \
+        --payload-source libc "$libcWorkspace" \
+        --output sbom.json -- "${@:2}"

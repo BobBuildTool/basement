@@ -1,0 +1,18 @@
+metaEnvironment:
+    PKG_SUMMARY: "GNU C++ runtime"
+    PKG_LICENSE: "GPL-3.0-or-later WITH GCC-exception-3.1"
+depends:
+    - name: cross-toolchain
+      use: [tools]
+    - name: devel::bob-sbom
+      use: [tools]
+buildTools: [target-toolchain, bob-sbom]
+buildAuditFiles:
+    SBOM_INVENTORY: sbom.json
+buildScript: |
+    echo "Build libstdc++"
+    bob-sbom runtime --payload libstdc++ --provider target-toolchain --output sbom.json
+packageScript: |
+    echo "Package libstdc++"
+    mkdir -p lib
+    printf '#!/bin/sh\necho libstdc++\n' > lib/libstdc++.so.6
