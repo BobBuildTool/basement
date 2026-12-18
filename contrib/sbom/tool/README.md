@@ -229,3 +229,9 @@ listed below.
 [spdx3-schema]: https://spdx.org/schema/3.0.1/spdx-json-schema.json
 [spdx3-context]: https://spdx.org/rdf/3.0.1/spdx-context.jsonld
 [spdx3-model]: https://spdx.org/rdf/3.0.1/spdx-model.ttl
+
+## Unit tests
+
+Run `python3 -B -m unittest discover -v` from this directory. The tests
+use synthetic audits and need only the Python standard library. The
+[firmware fixture](../test-recipes/) exercises full exports and validation.
