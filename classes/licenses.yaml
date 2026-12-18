@@ -1,16 +1,36 @@
 buildScript: |
     ln -snf $1 .bob-license-src
 
-packageVars: [PKG_LICENSE, PKG_LICENSE_PATH, BASEMENT_ADD_LICENSE]
+packageVars:
+    - PKG_LICENSE
+    - PKG_LICENSE_PATH
+    - PKG_COPYRIGHT
+    - PKG_COPYRIGHT_PATH
+    - BASEMENT_ADD_LICENSE
 packageSetup: |
     __LICENSES_SRC=$1/.bob-license-src
-    # check if the supplied ref is has a valid idString SPDX-Spec v2.3 Annex D.1
-    licensesCheckValidRef () {
-        if [[ $1 =~ ^[A-Za-z0-9.\-]+$ ]]; then
-            return 0
-        fi
-        echo "Invalid License idRef: $1" >&2
-        return 1
+    licensesCopyRefs () {
+        local prefix=$1 text=$2 paths=$3 directory=$4
+        local id file pattern="${prefix}-([A-Za-z0-9.-]+)(.*)"
+        local -A refs=()
+        while IFS=: read -r id file ; do
+            if [[ -n $id && -n $file ]] ; then
+                if [[ ! $id =~ ^[A-Za-z0-9.-]+$ || $id == . || $id == .. ]] ; then
+                    echo "Invalid $prefix identifier: $id" >&2
+                    return 1
+                fi
+                refs["$id"]=$file
+            fi
+        done <<< "$paths"
+
+        while [[ $text =~ $pattern ]] ; do
+            id=${BASH_REMATCH[1]}
+            text=${BASH_REMATCH[2]}
+            if [[ -n ${refs[$id]:-} ]] ; then
+                mkdir -p "$directory"
+                cp "$__LICENSES_SRC/${refs[$id]}" "$directory/$id"
+            fi
+        done
     }
 
     licensesPackage () {
@@ -19,27 +39,13 @@ packageSetup: |
             return 1
         fi
         mkdir -p .bob
-        echo "${PKG_LICENSE}" > .bob/license
+        printf '%s\n' "$PKG_LICENSE" > .bob/license
+        licensesCopyRefs LicenseRef "$PKG_LICENSE" "${PKG_LICENSE_PATH:-}" .bob/licenses
 
-        declare -A LICENSE_REFS
-        while IFS=: read -r id file ; do
-            if [[ -n $id && -n $file ]] ; then
-                licensesCheckValidRef "$id"
-                LICENSE_REFS["$id"]="$file"
-            fi
-        done <<< "${PKG_LICENSE_PATH:-}"
-
-        local L="$PKG_LICENSE"
-        while [[ $L =~ LicenseRef-([A-Za-z0-9.-]+)(.*) ]] ; do
-            ID="${BASH_REMATCH[1]}"
-            L="${BASH_REMATCH[2]}"
-            if licensesCheckValidRef $ID && [ ${LICENSE_REFS[$ID]+set} ]; then
-                mkdir -p .bob/licenses
-                cp $__LICENSES_SRC/${LICENSE_REFS[$ID]} .bob/licenses/$ID
-            fi
-        done
-
-        return 0
+        if [[ -n ${PKG_COPYRIGHT:-} ]] ; then
+            printf '%s\n' "$PKG_COPYRIGHT" > .bob/copyright.txt
+            licensesCopyRefs CopyrightRef "$PKG_COPYRIGHT" "${PKG_COPYRIGHT_PATH:-}" .bob/copyright
+        fi
     }
 
 packageScript: |
