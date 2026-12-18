@@ -1,0 +1,12 @@
+name: bob-sbom
+"on": [push, pull_request]
+jobs:
+    unit-tests:
+        runs-on: ubuntu-latest
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Run bob-sbom unit tests
+              working-directory: contrib/sbom/tool
+              run: python3 -B -m unittest discover -v
