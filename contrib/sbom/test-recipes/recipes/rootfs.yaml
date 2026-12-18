@@ -1,0 +1,42 @@
+metaEnvironment:
+    PKG_SUMMARY: "Embedded root filesystem"
+depends:
+    - busybox
+    - example-app
+    - example-app2
+    - example-notices
+    - libc
+    - libc-runtime
+    - libstdc++
+    - libexample-dev
+    - name: image-builder
+      use: [tools]
+    - name: devel::bob-sbom
+      use: [tools]
+buildTools: [bob-sbom, image-builder]
+buildAuditFiles:
+    SBOM_INVENTORY: sbom.json
+buildScript: |
+    echo "Build rootfs"
+    mkdir -p install
+    inputs=()
+    for name in busybox example-app example-app2 example-notices libc libc-runtime libstdc++ libexample-tgt; do
+        workspace=${BOB_DEP_PATHS[$name]}
+        inputs+=(--component "$workspace")
+        for tree in bin lib; do
+            if [[ -d "$workspace/$tree" ]]; then
+                cp -a "$workspace/$tree" install/
+            fi
+        done
+    done
+    mv install/bin/example-app2 install/bin/renamed-app
+    printf '# installed configuration\n' >> install/bin/example-app
+    printf '#!/bin/sh\necho generated\n' > install/bin/generated
+    bob-sbom collect "${inputs[@]}" --staging-root "$PWD/install" \
+        --deployable "${BOB_DEP_PATHS[example-app2]}" "$PWD/install/bin/renamed-app" \
+        --output sbom.json -- "${@:2}"
+    tar --sort=name --mtime=@0 --owner=0 --group=0 -cf rootfs.tar -C install .
+
+packageScript: |
+    echo "Package rootfs"
+    cp "$1/rootfs.tar" .

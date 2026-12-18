@@ -204,6 +204,48 @@ defined:
 
         PKG_CPE: "cpe:2.3:a:gnu:glibc:%PKG_VERSION%:*:*:*:*:*:*:*"
 
+Recording SBOM information in recipes
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Bob already records package metadata, source checkouts, dependencies, and
+tools in its audit trail. Use ``bob-sbom`` when only the recipe can tell
+which files were included or where they came from.
+
+* **Building a package from source.** Set the applicable ``PKG_*`` values
+  in ``metaEnvironment``. The SBOM exporter requires ``PKG_VERSION`` and
+  ``PKG_LICENSE`` when the package has its own SCM checkout. Consuming a
+  tool through ``buildTools`` or ``packageTools`` already records the tool
+  relationship. These recipes generally need no ``bob-sbom`` call.
+* **Installing results from other packages.** Use ``bob-sbom collect`` in
+  the build or package step that selects what to ship. Pass the workspaces of
+  the packages whose results are installed, including injected dependencies
+  when their files are included. For example, a rootfs should record its
+  installed packages even when it does not forward them to the firmware.
+  Use ``--require-inventory`` for a dependency whose recorded contents
+  must be available to the exporter.
+* **Combining dependency results into a tool.** Use ``collect --assembly``
+  to record the packages whose results go into the tool. If downstream
+  recipes copy particular files from the tool, use ``--payload-source``
+  to name those files as a group and identify which dependency built them.
+  A toolchain wrapper, for example, can identify GCC as the producer of
+  the libstdc++ shared library in its sysroot.
+* **Copying files from a tool.** Use ``bob-sbom runtime`` in the step that
+  copies the files. Pass the tool name used in ``buildTools`` or ``packageTools``
+  and the same payload name declared by the tool's recipe. The SBOM can
+  then identify both the tool that supplied the files and the package
+  that produced them.
+
+For recipes that call ``bob-sbom``, use the ``devel::bob-sbom`` recipe
+with ``use: [tools]`` and name ``bob-sbom`` in the corresponding
+``buildTools`` or ``packageTools``. Keep a ``python3`` tool provider in
+scope. Attach the JSON written by the command to the same step through
+``buildAuditFiles`` or ``packageAuditFiles``. Use the fixed audit key
+``SBOM_INVENTORY`` and set its value to the filename passed to
+``--output``.
+
+See :ref:`usage-sbom` for the recipe fragment and export commands. The
+command reference is in ``contrib/sbom/tool/README.md``.
+
 Declaring configuration variables
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

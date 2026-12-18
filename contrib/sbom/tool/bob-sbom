@@ -1,0 +1,1024 @@
+#!/usr/bin/env python3
+"""Collect and export software inventories from Bob audit trails."""
+
+import argparse
+from datetime import datetime, timezone
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import os
+import stat
+import tarfile
+import zipfile
+import re
+import sys
+from tempfile import TemporaryDirectory
+from urllib.request import urlretrieve
+
+INVENTORY = "SBOM_INVENTORY"
+INVENTORY_VERSION = 1
+RELATIONS = ("contains", "depends", "tools", "assembly")
+
+
+class Audit:
+    """Read the root artifact and its referenced Bob audit records."""
+
+    def __init__(self, path):
+        self.path = path
+        if not path:
+            raise ValueError("required dependency audit is missing")
+        with gzip.open(path, "rt", encoding="utf-8") as stream:
+            document = json.load(stream)
+        self.root = document["artifact"]
+        self.records = {
+            record["artifact-id"]: record
+            for record in [*document["references"], self.root]
+        }
+
+    def steps(self, artifact):
+        """Follow the package's own checkout, build, and package records."""
+        record = self.records[artifact]
+        yield record
+        for argument in record.get("dependencies", {}).get("args", []):
+            child = self.records[argument]
+            if child["meta"]["step"] != "dist":
+                yield from self.steps(argument)
+
+    def inventory(self, artifact, required=False):
+        for step in self.steps(artifact):
+            if INVENTORY in step.get("files", {}):
+                data = json.loads(step["files"][INVENTORY])
+                if not isinstance(data, dict) or data.get("version") != INVENTORY_VERSION:
+                    raise ValueError(f"{self.path}: unsupported or malformed inventory")
+                return self.resolve_inventory(step, data)
+        if required:
+            raise ValueError(f"{self.path}: missing {INVENTORY}")
+        return {}
+
+
+    def resolve_inventory(self, step, data):
+        dependencies = step.get("dependencies", {})
+        # Inventory positions count dependency outputs, skipping the package
+        # build step and any other non-dist arguments.
+        results = [artifact for artifact in dependencies.get("args", [])
+                   if self.records[artifact]["meta"]["step"] == "dist"]
+
+        def resolve(position):
+            if type(position) is not int or not 0 <= position < len(results):
+                raise ValueError(f"{self.path}: invalid dependency position {position}")
+            return results[position]
+
+        for key in ("contains", "assembly", "required"):
+            data[key] = [resolve(position) for position in data.get(key, [])]
+        for artifact in data.pop("required"):
+            self.inventory(artifact, required=True)
+        data["payload_sources"] = {name: resolve(position)
+                                   for name, position in data.get("payload_sources", {}).items()}
+        data["texts"] = {resolve(int(position)): texts
+                         for position, texts in data.get("texts", {}).items()}
+        for entry in data.get("deployables", []):
+            if entry["owner"] is not None:
+                entry["owner"] = resolve(entry["owner"])
+        if "runtime" in data:
+            runtime = data["runtime"]
+            provider = runtime["provider"]
+            supplier = dependencies.get("tools", {}).get(provider)
+            if supplier is None:
+                raise ValueError(f"{self.path}: missing audited tool {provider}")
+            data["runtime"] = resolve_runtime(self, supplier, runtime)
+        return data
+
+
+def inventory():
+    return dict(version=INVENTORY_VERSION, contains=[], assembly=[], texts={})
+
+
+def staged_files(root):
+    for directory, dirs, files in os.walk(root):
+        dirs[:] = sorted(set(dirs) - {".bob", ".debug"})
+        for name in sorted(files):
+            path = Path(directory) / name
+            if stat.S_ISREG(path.lstat().st_mode):
+                yield path
+
+
+def file_info(path, relative, owner):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{path}: expected a regular deployable file")
+    digest = hashlib.sha512()
+    with path.open("rb") as stream:
+        header = stream.read(0x206)
+        stream.seek(0)
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    # Recognize common formats from their headers without unpacking them.
+    structured = (header.startswith((b"!<arch>\n", b"hsqs", b"070701", b"070702",
+                                     b"7z\xbc\xaf\x27\x1c"))
+                  or zipfile.is_zipfile(path) or tarfile.is_tarfile(path))
+    archive = structured or path.suffix == ".img"
+    executable = (bool(info.st_mode & 0o111) or header.startswith((b"\x7fELF", b"#!"))
+                  or header[0x202:0x206] == b"HdrS")
+    return dict(path=relative, owner=owner, sha512=digest.hexdigest(),
+                mtime=datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(),
+                executable=executable, archive=archive,
+                structured=structured)
+
+
+def collect_files(args, inputs):
+    if not (args.staging_root or args.deployable or args.output_file):
+        return []
+    root = args.staging_root.resolve() if args.staging_root else None
+    if root and not root.is_dir():
+        raise ValueError(f"{root}: staging root is not a directory")
+    explicit = {}
+    for workspace, filename in args.deployable:
+        if workspace not in inputs:
+            raise ValueError(f"{workspace}: unknown deployable owner")
+        path = Path(os.path.abspath(filename))
+        if path in explicit:
+            raise ValueError(f"{path}: duplicate deployable mapping")
+        explicit[path] = inputs[workspace]
+    for filename in args.output_file:
+        path = Path(os.path.abspath(filename))
+        if path in explicit:
+            raise ValueError(f"{path}: duplicate deployable mapping")
+        explicit[path] = None
+    files = set(staged_files(root)) if root else set()
+    for path in explicit:
+        if path.is_symlink() or (root and not path.resolve().is_relative_to(root)):
+            raise ValueError(f"{path}: invalid deployable path")
+    result = []
+    names = set()
+    for path in sorted(files | explicit.keys()):
+        relative = str(path.relative_to(root)) if root else path.name
+        if relative in names:
+            raise ValueError(f"{relative}: duplicate deployable path")
+        names.add(relative)
+        # Use the final staged bytes. Workspace paths identify the package
+        # that supplied the file, and explicit mappings handle renames.
+        if path in explicit:
+            owner = explicit[path]
+        else:
+            matches = [position for workspace, position in inputs.items()
+                       if (Path(workspace) / relative).is_file()
+                       and not (Path(workspace) / relative).is_symlink()]
+            if len(matches) > 1:
+                raise ValueError(f"{relative}: ambiguous deployable ownership")
+            owner = next(iter(matches), None)
+        result.append(dict(file_info(path, relative, owner), explicit=path in explicit))
+    return result
+
+
+def collect(args):
+    result = inventory()
+    inputs = {}
+    relationship = "assembly" if args.assembly else "contains"
+    for path in args.component:
+        if path in inputs:
+            raise ValueError(f"{path}: duplicate component workspace")
+        if not path or args.dependencies.count(path) != 1:
+            raise ValueError(f"{path}: expected one matching dependency workspace")
+        position = args.dependencies.index(path)
+        inputs[path] = position
+        result[relationship].append(position)
+        texts = {}
+        for directory, prefix in (("licenses", "LicenseRef"), ("copyright", "CopyrightRef")):
+            root = (Path(path) / ".bob" / directory).resolve()
+            if root.is_dir():
+                for entry in root.iterdir():
+                    if entry.resolve().is_relative_to(root) and entry.is_file():
+                        texts[f"{prefix}-{entry.name}"] = entry.read_text(encoding="utf-8")
+        if texts:
+            result["texts"][position] = texts
+    missing = set(args.require_inventory) - inputs.keys()
+    if missing:
+        raise ValueError(f"required inventory inputs missing: {', '.join(sorted(missing))}")
+    result["required"] = [inputs[path] for path in args.require_inventory]
+    payload_sources = {}
+    for payload, path in args.payload_source:
+        if payload in payload_sources:
+            raise ValueError(f"{payload}: payload name provided more than once")
+        if path not in inputs:
+            raise ValueError(f"{payload}: unknown payload source {path}")
+        payload_sources[payload] = inputs[path]
+    if payload_sources:
+        result["payload_sources"] = payload_sources
+    result.update(deployables=collect_files(args, inputs))
+    return result
+
+
+def reference_text(audit, artifact):
+    metadata = audit.records[artifact].get("metaEnv", {})
+    files = {}
+    for step in audit.steps(artifact):
+        files.update(step.get("files", {}))
+    texts = {}
+    for kind in ("LICENSE", "COPYRIGHT"):
+        for line in metadata.get(f"PKG_{kind}_PATH", "").splitlines():
+            if not line.strip():
+                continue
+            name, path = map(str.strip, line.split(":", 1))
+            text = files.get(path)
+            if text is not None:
+                prefix = "LicenseRef" if kind == "LICENSE" else "CopyrightRef"
+                texts[f"{prefix}-{name}"] = text
+    return texts
+
+
+def runtime(args):
+    return dict(inventory(), runtime={"provider": args.provider, "payloads": args.payload,
+                                      "component_type": args.component_type})
+
+
+def resolve_runtime(audit, supplier, runtime):
+    data = audit.inventory(supplier, required=True)
+    sources = data.get("payload_sources", {})
+    producers = []
+    for payload in runtime["payloads"]:
+        producer = sources.get(payload)
+        if producer not in audit.records or producer not in data["assembly"]:
+            raise ValueError(f"{audit.path}: unresolved {payload} producer")
+        if producer not in producers:
+            producers.append(producer)
+    primary, *additional = producers
+    version = audit.records[primary].get("metaEnv", {}).get("PKG_VERSION")
+    if not version:
+        raise ValueError(f"{audit.path}: {runtime['payloads'][0]} producer has no PKG_VERSION")
+    origin = {"supplier": supplier, "producer": primary, "version": version}
+    if additional:
+        origin["additional_producers"] = additional
+    if runtime["component_type"] != "library":
+        origin["component_type"] = runtime["component_type"]
+    return origin
+
+
+def cpe(recipe, metadata):
+    fields = ("part", "vendor", "product", "version", "update", "edition",
+              "language", "sw_edition", "target_sw", "target_hw", "other")
+    def escape(value):
+        return "".join(char if char.isascii() and (char.isalnum() or char in "._-")
+                       else "\\" + char for char in value)
+
+    product = escape(recipe.rsplit("::", 1)[-1])
+    version = escape(metadata["PKG_VERSION"]) if metadata.get("PKG_VERSION") else "*"
+    overrides = metadata.get("PKG_CPE", "")
+    overrides = overrides.replace("%NAME%", product).replace("%PKG_VERSION%", version)
+    if overrides.startswith("cpe:2.3:"):
+        return overrides
+    values = dict.fromkeys(fields, "*")
+    values.update(part="a", product=product, version=version)
+    if overrides and overrides != "UNKNOWN":
+        for override in overrides.split():
+            field, value = override.split(":", 1)
+            if field not in values:
+                raise ValueError(f"{recipe}: unknown CPE field {field}")
+            values[field] = value
+    return "cpe:2.3:" + ":".join(values.values())
+
+
+class Graph:
+    """Build package relationships once for use by all exporters."""
+
+    def __init__(self, audit, include_host_tools=False):
+        self.include_host_tools = include_host_tools
+        self.audit = audit
+        self.root = audit.root["artifact-id"]
+        audit.inventory(self.root, required=True)
+        self.components = {}
+        self.edges = {key: set() for key in RELATIONS}
+        self.origins = {}
+        self.licenses = {}
+        self.warnings = set()
+        self.texts = {}
+        self.deployables = {}
+        self.visit(self.root)
+        # Only containment determines what ships. Add runtime edges between
+        # those packages separately from the optional build provenance.
+        self.shipped = self.shipped_components()
+        for source in sorted(self.shipped):
+            for step in audit.steps(source):
+                for child in step.get("dependencies", {}).get("args", []):
+                    if child in self.shipped and (source, child) not in self.edges["contains"]:
+                        self.edges["depends"].add((source, child))
+
+    def reference(self, key):
+        """Qualify Bob artifact IDs and preserve already typed SBOM references."""
+        return "pkg-" + key if key in self.components else key
+
+    def shipped_components(self):
+        shipped = {self.root}
+        pending = [self.root]
+        while pending:
+            parent = pending.pop()
+            for source, child in self.edges["contains"]:
+                if source == parent and child not in shipped:
+                    shipped.add(child)
+                    pending.append(child)
+        return shipped
+
+    def visit(self, artifact):
+        if artifact in self.components:
+            return
+        audit = self.audit
+        if artifact not in audit.records:
+            raise ValueError(f"{audit.path}: inventory references missing artifact {artifact}")
+        record = audit.records[artifact]
+        recipe = record["meta"]["recipe"]
+        name = record["meta"]["package"].rsplit("/", 1)[-1]
+        data = audit.inventory(artifact)
+        self.texts.update(data.get("texts", {}))
+        self.deployables[artifact] = data.get("deployables", [])
+        steps = list(audit.steps(artifact))
+        scms = [scm for step in steps for scm in step.get("scms", [])]
+        metadata = dict(record.get("metaEnv", {}))
+        origin = data.get("runtime")
+        if origin:
+            metadata["PKG_VERSION"] = origin["version"]
+            self.origins[artifact] = origin
+        for key in ("PKG_VERSION", "PKG_LICENSE"):
+            if scms and not metadata.get(key):
+                raise ValueError(f"{name}: missing required {key}")
+        self.components[artifact] = (name, recipe, metadata, scms)
+        for key in ("contains", "assembly"):
+            if key == "assembly" and not self.include_host_tools:
+                continue
+            for child in data.get(key, []):
+                self.edges[key].add((artifact, child))
+                self.visit(child)
+        if not self.include_host_tools:
+            return
+        if origin:
+            self.visit(origin["supplier"])
+            for producer in [origin["producer"], *origin.get("additional_producers", [])]:
+                self.visit(producer)
+        for step in steps:
+            dependencies = step.get("dependencies", {})
+            for tool_name, child in dependencies.get("tools", {}).items():
+                if tool_name != "bob-sbom":
+                    self.edges["tools"].add((artifact, child))
+                    self.visit(child)
+
+    def payload_links(self, artifact):
+        origin = self.origins[artifact]
+        if origin["supplier"] in self.components:
+            yield "supplier", origin["supplier"]
+        for producer in [origin["producer"], *origin.get("additional_producers", [])]:
+            if producer in self.components:
+                yield "producer", producer
+
+    def checkout_website(self, artifact):
+        producer = self.origins.get(artifact, {}).get("producer", artifact)
+        for step in self.audit.steps(producer):
+            for scm in step.get("scms", []):
+                url = scm.get("url") or scm.get("remotes", {}).get("origin")
+                if url and re.fullmatch(r"https?://[^/\s@]+(?:/[^\s]*)?", url):
+                    return url
+        return None
+
+    def metadata(self, artifact):
+        name, recipe, metadata, scms = self.components[artifact]
+        texts = dict(reference_text(self.audit, artifact))
+        texts.update(self.texts.get(artifact, {}))
+        license_text = metadata.get("PKG_LICENSE")
+        copyright_text = metadata.get("PKG_COPYRIGHT")
+        for ref in sorted(set(re.findall(r"(?<![\w-])LicenseRef-[\w.-]+", license_text or ""))):
+            if ref not in texts:
+                self.warnings.add(f"{name}: unresolved {ref}")
+                license_text = None
+                continue
+            identifier = f"{ref}-{artifact}"
+            self.licenses[identifier] = texts[ref]
+            if license_text:
+                license_text = re.sub(rf"(?<![\w.-]){re.escape(ref)}(?![\w.-])",
+                                      identifier, license_text)
+        for ref in sorted(set(re.findall(r"CopyrightRef-[\w.-]+", copyright_text or ""))):
+            if ref not in texts:
+                self.warnings.add(f"{name}: unresolved {ref}")
+                copyright_text = None
+            elif copyright_text:
+                copyright_text = copyright_text.replace(ref, texts[ref])
+        url = next((scm["url"] for scm in scms if scm["type"] == "url"), None)
+        cpe_metadata = metadata
+        if artifact in self.origins and not metadata.get("PKG_CPE"):
+            producer = self.origins[artifact]["producer"]
+            record = self.audit.records[producer]
+            recipe = record["meta"]["recipe"]
+            cpe_metadata = record.get("metaEnv", {})
+        locator = None
+        if cpe_metadata.get("PKG_VERSION") or cpe_metadata.get("PKG_CPE"):
+            locator = cpe(recipe, cpe_metadata)
+        return name, locator, metadata, license_text, copyright_text, url
+
+
+def spdx(graph):
+    def ref(artifact):
+        return "SPDXRef-" + graph.reference(artifact)
+
+    def relationship(source, kind, target, **extra):
+        return dict(spdxElementId=source, relationshipType=kind,
+                    relatedSpdxElement=target, **extra)
+
+    packages = []
+    for artifact in sorted(graph.components):
+        name, locator, metadata, license_text, copyright_text, url = graph.metadata(artifact)
+        package = dict(SPDXID=ref(artifact), name=name, downloadLocation=url or "NOASSERTION",
+                       filesAnalyzed=False, licenseDeclared=license_text or "NOASSERTION",
+                       licenseConcluded="NOASSERTION", copyrightText=copyright_text or "NOASSERTION")
+        for key, field in (("PKG_VERSION", "versionInfo"), ("PKG_SUMMARY", "summary")):
+            if metadata.get(key):
+                package[field] = metadata[key]
+        if locator:
+            package["externalRefs"] = [dict(referenceCategory="SECURITY",
+                 referenceType="cpe23Type", referenceLocator=locator)]
+        packages.append(package)
+    relationships = [relationship("SPDXRef-DOCUMENT", "DESCRIBES", ref(graph.root))]
+    for key, kind in (("contains", "CONTAINS"), ("depends", "DEPENDS_ON"),
+                      ("assembly", "GENERATED_FROM"), ("tools", "BUILD_TOOL_OF")):
+        for parent, child in sorted(graph.edges[key]):
+            if key == "tools":
+                parent, child = child, parent
+            relationships.append(relationship(ref(parent), kind, ref(child)))
+    for library, origin in sorted(graph.origins.items()):
+        extra = {}
+        if origin["supplier"] in graph.components:
+            extra["comment"] = f"Sysroot payload supplied by {ref(origin['supplier'])}"
+        for role, producer in graph.payload_links(library):
+            if role == "producer":
+                relationships.append(relationship(ref(library), "GENERATED_FROM", ref(producer), **extra))
+    created = datetime.fromisoformat(graph.audit.root["build"]["date"]).astimezone(timezone.utc)
+    document = dict(spdxVersion="SPDX-2.3", dataLicense="CC0-1.0", SPDXID="SPDXRef-DOCUMENT",
+                    name=graph.components[graph.root][0],
+                    documentNamespace=f"https://bobbuildtool.github.io/sbom/{graph.root}",
+                    creationInfo=dict(created=created.strftime("%Y-%m-%dT%H:%M:%SZ"), creators=["Tool: bob-sbom"]),
+                    packages=packages, relationships=relationships)
+    if graph.licenses:
+        document["hasExtractedLicensingInfos"] = [
+            dict(licenseId=key, extractedText=value) for key, value in sorted(graph.licenses.items())
+        ]
+    return document
+
+
+def cyclonedx(graph):
+    def component(artifact):
+        name, locator, metadata, license_text, copyright_text, url = graph.metadata(artifact)
+        kind = "firmware" if artifact == graph.root else "application"
+        if artifact in graph.origins:
+            kind = graph.origins[artifact].get("component_type", "library")
+        item = {"bom-ref": graph.reference(artifact), "type": kind, "name": name}
+        for key, field in (("PKG_VERSION", "version"), ("PKG_SUMMARY", "description")):
+            if metadata.get(key):
+                item[field] = metadata[key]
+        if locator:
+            item["cpe"] = locator
+        if license_text:
+            item["licenses"] = [{"expression": license_text, "acknowledgement": "declared"}]
+        if copyright_text:
+            item["copyright"] = copyright_text
+        if url:
+            item["externalReferences"] = [{"type": "distribution", "url": url}]
+        properties = [
+            dict(name=f"bob:license-text:{identifier}", value=text)
+            for identifier, text in sorted(graph.licenses.items())
+            if license_text and identifier.endswith("-" + artifact)
+        ]
+        for parent, child in sorted(graph.edges["contains"]):
+            if child == artifact:
+                properties.append(dict(name="bob:contained-by", value=graph.reference(parent)))
+        for source, tool in sorted(graph.edges["tools"]):
+            if tool == artifact:
+                properties.append(dict(name="bob:build-tool-of", value=graph.reference(source)))
+        for wrapper, member in sorted(graph.edges["assembly"]):
+            if member == artifact:
+                properties.append(dict(name="bob:assembly-input-of", value=graph.reference(wrapper)))
+        if artifact in graph.origins:
+            for role, target in graph.payload_links(artifact):
+                properties.append(dict(name=f"bob:payload-{role}", value=graph.reference(target)))
+        if properties:
+            item["properties"] = properties
+        return item
+
+    document = dict(bomFormat="CycloneDX", specVersion="1.6", version=1,
+                    metadata={"component": component(graph.root)},
+                    components=[component(artifact)
+                                for artifact in sorted(graph.shipped - {graph.root})])
+    tools = sorted(graph.components.keys() - graph.shipped)
+    if tools:
+        document["formulation"] = [{"components": [component(artifact) for artifact in tools]}]
+    dependency_edges = graph.edges["depends"] | graph.edges["contains"]
+    document["dependencies"] = [
+        dict(ref=graph.reference(artifact),
+             dependsOn=sorted(graph.reference(child) for parent, child in dependency_edges
+                              if parent == artifact))
+        for artifact in sorted(graph.shipped)
+    ]
+    return document
+
+
+SPDX_CONTEXT = "https://spdx.org/rdf/3.0.1/spdx-context.jsonld"
+VALIDATION_DATA_DIR = Path(__file__).resolve().parent / "validation"
+SPDX_VALIDATION_FILES = {
+    "spdx23.json": "https://raw.githubusercontent.com/spdx/spdx-spec/v2.3/schemas/spdx-schema.json",
+    "spdx3.json": "https://spdx.org/schema/3.0.1/spdx-json-schema.json",
+    "spdx-context.jsonld": SPDX_CONTEXT,
+    "spdx-model.ttl": "https://spdx.org/rdf/3.0.1/spdx-model.ttl",
+}
+
+
+def download_spdx_validation(data_dir):
+    data_dir.mkdir(parents=True, exist_ok=True)
+    # Stage all downloads before replacing any local validation files.
+    with TemporaryDirectory(dir=data_dir) as temporary:
+        staging = Path(temporary)
+        for name, url in SPDX_VALIDATION_FILES.items():
+            print(f"Downloading {name}...", file=sys.stderr)
+            urlretrieve(url, staging / name)
+        for name in SPDX_VALIDATION_FILES:
+            (staging / name).replace(data_dir / name)
+    print(f"Downloaded SPDX validation files to {data_dir}", file=sys.stderr)
+
+
+def timestamp(graph):
+    return datetime.fromisoformat(graph.audit.root["build"]["date"]).astimezone(
+        timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+COMPLETENESS = ("unknown", "complete", "incomplete")
+
+
+class TRProfile:
+    """Resolve TR metadata and deployable file references for both formats."""
+
+    def __init__(self, graph, args):
+        self.graph = graph
+        self.extra = json.loads(args.metadata.read_text()) if args.metadata else {}
+        self.creator = self.contact(self.extra.get("creator", {}))
+        default = args.completeness or self.extra.get("completeness", "unknown")
+        if default not in COMPLETENESS:
+            raise ValueError("invalid dependency completeness")
+        self.completeness = {}
+        self.files = {}
+        occurrences = {}
+        self.components = {}
+        self.external = {}
+        self.external_edges = set()
+        warnings = graph.warnings
+        if not self.creator:
+            warnings.add("SBOM: missing creator email or URL")
+        for artifact in sorted(graph.shipped):
+            name, _, metadata, declared, _, _ = graph.metadata(artifact)
+            package = graph.audit.records[artifact]["meta"]["package"].rsplit("/", 1)[-1]
+            extra = dict(self.extra.get("components", {}).get(package, {}))
+            extra.update(extra.pop("versions", {}).get(metadata.get("PKG_VERSION"), {}))
+            creator = extra.get("creator", {})
+            extra["creator"] = self.contact(creator)
+            if not extra["creator"]:
+                website = graph.checkout_website(artifact)
+                if website:
+                    extra["creator"] = {**creator, "url": website}
+            extra["version"] = metadata.get("PKG_VERSION") or extra.get("version")
+            extra.setdefault("distributionLicense", declared)
+            self.components[artifact] = extra
+            for key in extra.get("externalDependencies", []):
+                ref = "external-" + hashlib.sha256(key.encode()).hexdigest()
+                self.external_edges.add((artifact, ref))
+                if ref in self.external:
+                    continue
+                component = dict(self.extra.get("externalComponents", {}).get(key, {}))
+                component["creator"] = self.contact(component.get("creator", {}))
+                for field in ("name", "version", "creator"):
+                    if not component.get(field):
+                        warnings.add(f"{key}: missing external component {field}")
+                if not (component.get("cpe") or component.get("purl")):
+                    warnings.add(f"{key}: missing external component CPE or purl")
+                component.setdefault("name", key)
+                self.external[ref] = component
+            for field in ("creator", "distributionLicense"):
+                if not extra.get(field):
+                    warnings.add(f"{name}: missing {field}")
+            for entry in graph.deployables[artifact]:
+                if not re.fullmatch(r"[a-f0-9]{128}", entry["sha512"]):
+                    raise ValueError(f"{name}: invalid SHA-512 for {entry['path']}")
+                if not (entry.get("explicit") or entry["executable"] or entry["archive"]):
+                    continue
+                owner = artifact if entry["owner"] is None else entry["owner"]
+                if owner not in graph.shipped:
+                    raise ValueError(f"{name}: deployable owner is outside delivery")
+                digest = entry["sha512"]
+                count = occurrences.get(digest, 0) + 1
+                occurrences[digest] = count
+                # Identical bytes can occur at several installation paths.
+                ref = f"file-{digest}" if count == 1 else f"file-{digest}-{count}"
+                self.files[ref] = (artifact, owner, entry)
+        for key, extra in {**self.components, **self.external}.items():
+            value = extra.get("completeness", default)
+            if value not in COMPLETENESS:
+                raise ValueError(f"{key}: invalid dependency completeness")
+            self.completeness[graph.reference(key)] = value
+        # A single archive supplied by a package can represent the deployed
+        # container of the files collected inside that package.
+        archives = {}
+        for ref, (container, owner, entry) in self.files.items():
+            self.completeness[ref] = self.completeness[graph.reference(owner)]
+            if entry["archive"] and owner != container:
+                archives.setdefault(owner, []).append(ref)
+        self.containers = {owner: refs[0] for owner, refs in archives.items() if len(refs) == 1}
+        by_owner = {}
+        for _, owner, entry in self.files.values():
+            by_owner.setdefault(owner, []).append(entry)
+        for artifact, extra in self.components.items():
+            owned_files = by_owner.get(artifact, [])
+            name = graph.components[artifact][0]
+            if not owned_files and not extra.get("logical"):
+                warnings.add(f"{name}: missing deployable file or logical designation")
+            if not extra.get("version"):
+                if len(owned_files) == 1 and not extra.get("logical"):
+                    extra["version"] = owned_files[0]["mtime"]
+                else:
+                    warnings.add(f"{name}: missing version")
+        if not self.files:
+            warnings.add("SBOM: no deployable executables or archives in the inventory")
+
+    def spdx_completeness(self, key):
+        value = self.completeness.get(self.graph.reference(key), "unknown")
+        return "noAssertion" if value == "unknown" else value
+
+    @staticmethod
+    def contact(value):
+        if not isinstance(value, dict):
+            raise ValueError("creator must be an object")
+        if value.get("email") and not re.fullmatch(r"[^\s@]+@[^\s@]+", value["email"]):
+            raise ValueError("invalid creator email")
+        if value.get("url") and not re.fullmatch(r"https?://[^\s]+", value["url"]):
+            raise ValueError("invalid creator URL")
+        return value if value.get("email") or value.get("url") else {}
+
+
+def spdx3(graph, profile=None):
+    base = f"https://bobbuildtool.github.io/sbom/{graph.root}/"
+    elements = []
+    # Every element links to the same JSON-LD CreationInfo blank node.
+    creation = "_:creation"
+
+    def iri(key):
+        return base + graph.reference(key)
+
+    def add(key, kind, **fields):
+        element = dict(type=kind, spdxId=iri(key), creationInfo=creation, **fields)
+        elements.append(element)
+        return element
+
+    def relationship(source, target, kind, scope=None, **fields):
+        if scope:
+            fields["scope"] = scope
+        return add(f"relationship/{len(elements)}",
+                   "LifecycleScopedRelationship" if scope else "Relationship",
+                   **{"from": iri(source), "to": [iri(target)],
+                      "relationshipType": kind, **fields})
+
+    def agent(key, contact):
+        kind = "email" if contact.get("email") else "urlScheme"
+        value = contact.get("email") or contact["url"]
+        return add("creator/" + key, "Organization", name=contact.get("name", value),
+                   externalIdentifier=[dict(type="ExternalIdentifier",
+                                            externalIdentifierType=kind, identifier=value)])["spdxId"]
+
+    def licence(key, expression):
+        element = add(key, "simplelicensing_LicenseExpression",
+                      simplelicensing_licenseExpression=expression)
+        custom = []
+        for license_id in sorted(set(re.findall(r"LicenseRef-[\w.-]+", expression))):
+            if license_id in graph.licenses:
+                ref = "license/" + license_id
+                if not any(item.get("spdxId") == base + ref for item in elements):
+                    add(ref, "expandedlicensing_CustomLicense", name=license_id,
+                        simplelicensing_licenseText=graph.licenses[license_id])
+                custom.append(dict(type="DictionaryEntry", key=license_id, value=base + ref))
+        if custom:
+            element["simplelicensing_customIdToUri"] = custom
+        return key
+
+    def license_relationship(key, expression, kind, **fields):
+        if expression:
+            target = licence(f"license/{len(elements)}", expression)
+            relationship(key, target, kind, **fields)
+
+    tool = add("tool", "Tool", name="bob-sbom")["spdxId"]
+    creator = agent("sbom", profile.creator if profile and profile.creator else
+                    {"name": "Bob Build Tool", "url": "https://bobbuildtool.github.io/"})
+    for artifact in sorted(graph.components):
+        name, locator, meta, declared, copyright_text, url = graph.metadata(artifact)
+        extra = profile.components.get(artifact, {}) if profile else {}
+        item = add(artifact, "software_Package", name=name)
+        for field, value in {
+            "summary": meta.get("PKG_SUMMARY"), "software_copyrightText": copyright_text,
+            "software_downloadLocation": url,
+            "software_packageVersion": extra.get("version") or meta.get("PKG_VERSION"),
+        }.items():
+            if value:
+                item[field] = value
+        if extra.get("sourceUri"):
+            item["externalRef"] = [dict(type="ExternalRef", externalRefType="sourceArtifact",
+                                        locator=[extra["sourceUri"]])]
+        if extra.get("deployableUri"):
+            item["software_downloadLocation"] = extra["deployableUri"]
+        if locator:
+            item["externalIdentifier"] = [dict(type="ExternalIdentifier",
+                                               externalIdentifierType="cpe23", identifier=locator)]
+        license_relationship(artifact, declared, "hasDeclaredLicense")
+        if extra.get("creator"):
+            item["originatedBy"] = [agent(artifact, extra["creator"])]
+        license_relationship(artifact, extra.get("distributionLicense"), "hasConcludedLicense")
+        license_relationship(artifact, extra.get("effectiveLicense"), "other",
+                             comment="hasEffectiveLicense")
+
+    for key, kind, scope in (("contains", "contains", None), ("depends", "dependsOn", "runtime"),
+                             ("tools", "usesTool", "build"), ("assembly", "generates", None)):
+        for parent, child in sorted(graph.edges[key]):
+            fields = {}
+            if profile and key in ("contains", "depends"):
+                fields["completeness"] = profile.spdx_completeness(parent)
+            if key == "assembly":
+                parent, child = child, parent
+            relationship(parent, child, kind, scope, **fields)
+    for artifact in sorted(graph.origins):
+        for role, producer in graph.payload_links(artifact):
+            if role == "producer":
+                relationship(producer, artifact, "generates")
+    if profile:
+        for ref, extra in sorted(profile.external.items()):
+            item = add(ref, "software_Package", name=extra["name"])
+            for key, field in (("version", "software_packageVersion"), ("purl", "software_packageUrl")):
+                if extra.get(key):
+                    item[field] = extra[key]
+            if extra.get("cpe"):
+                item["externalIdentifier"] = [dict(type="ExternalIdentifier",
+                                                   externalIdentifierType="cpe23",
+                                                   identifier=extra["cpe"])]
+            if extra.get("creator"):
+                item["originatedBy"] = [agent(ref, extra["creator"])]
+        for parent, child in sorted(profile.external_edges):
+            relationship(parent, child, "dependsOn", "runtime",
+                         completeness=profile.spdx_completeness(parent))
+        for ref, (container, owner, entry) in sorted(profile.files.items()):
+            purposes = ["container" if entry["structured"] else "firmware"]
+            for field in ("executable", "archive"):
+                if entry[field]:
+                    purposes.append(field)
+            add(ref, "software_File", name=Path(entry["path"]).name,
+                software_additionalPurpose=purposes,
+                verifiedUsing=[dict(type="Hash", algorithm="sha512", hashValue=entry["sha512"])])
+            relationship(owner, ref, "hasDistributionArtifact", completeness="complete")
+            parent = profile.containers.get(container, container)
+            if parent != owner:
+                relationship(parent, ref, "contains", completeness=profile.spdx_completeness(parent))
+    license_id = licence("data-license", "CC0-1.0")
+    profiles = ["core", "software", "simpleLicensing", "expandedLicensing"]
+    sbom = add("sbom", "software_Sbom", rootElement=[iri(graph.root)],
+               profileConformance=profiles, element=[e["spdxId"] for e in elements])
+    add("document", "SpdxDocument", dataLicense=base + license_id,
+        profileConformance=profiles, rootElement=[sbom["spdxId"]],
+        element=[e["spdxId"] for e in elements])
+    elements.append({"type": "CreationInfo", "@id": creation, "specVersion": "3.0.1",
+                     "created": timestamp(graph), "createdBy": [creator], "createdUsing": [tool]})
+    return {"@context": SPDX_CONTEXT, "@graph": elements}
+
+
+def cdx_contact(contact):
+    result = {}
+    if contact.get("name"):
+        result["name"] = contact["name"]
+    if contact.get("email"):
+        result["contact"] = [{"email": contact["email"]}]
+    elif contact.get("url"):
+        result["url"] = [contact["url"]]
+    return result
+
+
+def cdx_tr(document, graph, profile):
+    metadata = document["metadata"]
+    metadata["timestamp"] = timestamp(graph)
+    if profile.creator:
+        metadata["manufacturer"] = cdx_contact(profile.creator)
+    components = {item["bom-ref"]: item
+                  for item in [metadata["component"], *document["components"]]}
+    dependencies = {item["ref"]: set(item["dependsOn"]) for item in document["dependencies"]}
+
+    def enrich(item, extra):
+        for key, kind in (("sourceUri", "source-distribution"), ("deployableUri", "distribution")):
+            if extra.get(key):
+                refs = item.setdefault("externalReferences", [])
+                refs.append(dict(type=kind, url=extra[key]))
+        if extra.get("creator"):
+            item["manufacturer"] = cdx_contact(extra["creator"])
+        if extra.get("version"):
+            item["version"] = extra["version"]
+        properties = item.setdefault("properties", [])
+        if extra.get("distributionLicense"):
+            for original in item.get("licenses", []):
+                properties.append(dict(name="bob:original-license", value=original["expression"]))
+            item["licenses"] = [dict(expression=extra["distributionLicense"],
+                                     acknowledgement="concluded")]
+        if extra.get("effectiveLicense"):
+            properties.append(dict(name="bsi:component:effectiveLicence",
+                                   value=extra["effectiveLicense"]))
+        if not properties:
+            item.pop("properties")
+
+    packages = {graph.reference(key): extra for key, extra in profile.components.items()}
+    for ref, item in components.items():
+        enrich(item, packages[ref])
+    for ref, (container, owner, entry) in sorted(profile.files.items()):
+        item = dict(type="file", name=Path(entry["path"]).name, **{"bom-ref": ref},
+                    hashes=[dict(alg="SHA-512", content=entry["sha512"])])
+        owner_ref = graph.reference(owner)
+        extra = packages[owner_ref]
+        enrich(item, {**extra, "version": extra.get("version") or entry["mtime"]})
+        if "cpe" in components[owner_ref]:
+            item["cpe"] = components[owner_ref]["cpe"]
+        properties = item.setdefault("properties", [])
+        for field, yes, no in (("executable", "executable", "non-executable"),
+                               ("archive", "archive", "no archive"),
+                               ("structured", "structured", "unstructured")):
+            properties.append(dict(name=f"bsi:component:{field}",
+                                   value=yes if entry[field] else no))
+        properties.append(dict(name="bsi:component:filename", value=item["name"]))
+        document["components"].append(item)
+        parent = profile.containers.get(container, container)
+        dependencies.setdefault(graph.reference(parent), set()).add(ref)
+        dependencies[owner_ref].add(ref)
+        dependencies.setdefault(ref, set())
+    for ref, extra in sorted(profile.external.items()):
+        item = {"type": "library", "name": extra["name"], "bom-ref": ref, "scope": "required"}
+        for field in ("version", "purl", "cpe"):
+            if extra.get(field):
+                item[field] = extra[field]
+        if extra.get("creator"):
+            item["manufacturer"] = cdx_contact(extra["creator"])
+        document["components"].append(item)
+        dependencies[ref] = set()
+    for parent, child in profile.external_edges:
+        dependencies[graph.reference(parent)].add(child)
+    document["dependencies"] = [dict(ref=ref, dependsOn=sorted(targets))
+                                for ref, targets in sorted(dependencies.items())]
+    groups = {}
+    for ref in sorted(dependencies):
+        aggregate = profile.completeness[ref]
+        groups.setdefault(aggregate, []).append(ref)
+    document["compositions"] = [
+        dict(aggregate=aggregate, dependencies=refs)
+        for aggregate, refs in sorted(groups.items())
+    ]
+    return document
+
+
+def validate_bsi_properties(document):
+    values = {"executable": {"executable", "non-executable"},
+              "archive": {"archive", "no archive"},
+              "structured": {"structured", "unstructured"}}
+    for item in document["components"]:
+        if item["type"] != "file":
+            continue
+        properties = item.get("properties", [])
+        for name, allowed in {**values, "filename": {item["name"]}}.items():
+            matches = [p["value"] for p in properties if p["name"] == f"bsi:component:{name}"]
+            if len(matches) != 1 or matches[0] not in allowed:
+                raise ValueError(f"{item['name']}: invalid BSI {name} property")
+
+
+def validate_export(document, args, data_dir):
+    try:
+        if args.format == "cyclonedx":
+            print("Checking the CycloneDX 1.6 JSON schema...", file=sys.stderr)
+            from cyclonedx.schema import SchemaVersion
+            from cyclonedx.validation.json import JsonStrictValidator
+
+            error = JsonStrictValidator(SchemaVersion.V1_6).validate_str(json.dumps(document))
+            if error is not None:
+                raise ValueError(f"CycloneDX validation failed: {error.message}")
+            if args.tr_03183_2:
+                print("Checking BSI TR-03183-2 file properties...", file=sys.stderr)
+                validate_bsi_properties(document)
+            return
+
+        version = "3.0.1" if args.format == "spdx-3.0.1" else "2.3"
+        print(f"Checking the SPDX {version} JSON schema...", file=sys.stderr)
+        import jsonschema
+
+        name = "spdx3.json" if args.format == "spdx-3.0.1" else "spdx23.json"
+        schema = json.loads((data_dir / name).read_text())
+        error = next(jsonschema.validators.validator_for(schema)(schema).iter_errors(document), None)
+        if error is not None:
+            raise ValueError(f"SPDX schema validation failed at {error.json_path}: {error.message}")
+        if args.format == "spdx-3.0.1":
+            print("Checking SPDX 3.0.1 SHACL constraints...", file=sys.stderr)
+            from pyshacl import validate
+            from rdflib import Graph as RDFGraph
+
+            # Use the downloaded context for RDF parsing so SHACL validation
+            # can run offline. The exported document keeps the published URI.
+            context = json.loads((data_dir / "spdx-context.jsonld").read_text())["@context"]
+            local_document = {**document, "@context": context}
+            rdf = RDFGraph().parse(data=json.dumps(local_document), format="json-ld")
+            model = data_dir / "spdx-model.ttl"
+            ok, _, report = validate(rdf, shacl_graph=str(model), ont_graph=str(model),
+                                     inference="none")
+            if not ok:
+                raise ValueError(f"SPDX SHACL validation failed:\n{report}")
+    except ImportError as error:
+        raise ValueError("install the optional validators from requirements-validation.txt") from error
+
+
+def report_warnings(warnings, args):
+    accepted = set()
+    if args.warning_config:
+        entries = json.loads(args.warning_config.read_text(encoding="utf-8"))
+        if not isinstance(entries, list) or not all(
+                isinstance(entry, str) and entry.strip() for entry in entries):
+            raise ValueError(f"{args.warning_config}: expected a JSON array of warning strings")
+        accepted.update(entries)
+
+    for message in sorted(warnings & accepted):
+        print(f"ACCEPTED: {message}", file=sys.stderr)
+    outstanding = sorted(warnings - accepted)
+    if outstanding and args.strict:
+        raise ValueError("\n".join(outstanding))
+    for message in outstanding:
+        print(f"WARNING: {message}", file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    collector = commands.add_parser("collect", help="collect the contents of an assembly")
+    collector.add_argument("--staging-root", type=Path)
+    collector.add_argument("--deployable", nargs=2, action="append", default=[],
+                           metavar=("COMPONENT", "FILE"))
+    collector.add_argument("--output-file", action="append", default=[], metavar="FILE")
+    collector.add_argument("--component", action="append", default=[], metavar="PATH")
+    collector.add_argument("--require-inventory", action="append", default=[], metavar="PATH")
+    collector.add_argument("dependencies", nargs="*", metavar="DEPENDENCY_WORKSPACE")
+    collector.add_argument("--assembly", action="store_true", help="record build-time assembly inputs")
+    collector.add_argument("--payload-source", nargs=2, action="append", default=[],
+                           metavar=("PAYLOAD", "PATH"))
+    extraction = commands.add_parser("runtime", help="record extraction provenance for a named payload")
+    extraction.add_argument("--payload", action="append", required=True)
+    extraction.add_argument("--component-type", choices=("library", "application", "data"),
+                            default="library")
+    extraction.add_argument("--provider", required=True)
+    exporter = commands.add_parser("export", help="export a firmware package audit")
+    exporter.add_argument("--format", choices=("spdx", "spdx-3.0.1", "cyclonedx"), required=True)
+    exporter.add_argument("--include-host-tools", action="store_true",
+                          help="include build tools, their inputs and build relationships")
+    exporter.add_argument("--tr-03183-2", action="store_true")
+    exporter.add_argument("--metadata", type=Path)
+    exporter.add_argument("--completeness", choices=COMPLETENESS,
+                          help="default dependency completeness for TR export (default: unknown)")
+    exporter.add_argument("--warning-config", type=Path, metavar="FILE",
+                          help="JSON array of exact warning messages accepted during export")
+    exporter.add_argument("--strict", action="store_true",
+                          help="fail on any unaccepted warning")
+    exporter.add_argument("--validate", action="store_true",
+                          help="validate before writing and report progress on stderr")
+    exporter.add_argument("audit")
+    downloader = commands.add_parser("download-spdx-validation",
+                                     help="download SPDX 2.3 and 3.0.1 validation files")
+    for command in (exporter, downloader):
+        command.add_argument("--validation-data", type=Path, default=VALIDATION_DATA_DIR)
+    for command in (collector, extraction, exporter):
+        command.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if args.command == "export" and args.completeness and not args.tr_03183_2:
+        exporter.error("--completeness requires --tr-03183-2")
+    if args.command == "export" and args.tr_03183_2 and args.format == "spdx":
+        exporter.error("--tr-03183-2 requires --format spdx-3.0.1 or --format cyclonedx")
+    try:
+        if args.command == "download-spdx-validation":
+            download_spdx_validation(args.validation_data)
+            return
+        if args.command == "export":
+            graph = Graph(Audit(args.audit), args.include_host_tools)
+            profile = TRProfile(graph, args) if args.tr_03183_2 else None
+            if args.format == "spdx":
+                result = spdx(graph)
+            elif args.format == "spdx-3.0.1":
+                result = spdx3(graph, profile)
+            else:
+                result = cyclonedx(graph)
+                if profile:
+                    result = cdx_tr(result, graph, profile)
+            report_warnings(graph.warnings, args)
+            if args.validate:
+                validate_export(result, args, args.validation_data)
+        else:
+            result = {"collect": collect, "runtime": runtime}[args.command](args)
+        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        if args.command == "export" and args.validate:
+            print(f"Validation passed. Wrote {args.output}", file=sys.stderr)
+    except (OSError, EOFError, ValueError, KeyError, TypeError) as error:
+        parser.exit(1, f"bob-sbom {args.command}: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

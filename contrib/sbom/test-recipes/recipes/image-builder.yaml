@@ -1,0 +1,14 @@
+metaEnvironment:
+    PKG_SUMMARY: "Filesystem image builder"
+    PKG_VERSION: "1.47.2"
+    PKG_LICENSE: "GPL-2.0-only"
+checkoutSCM:
+    scm: import
+    url: ../source
+    recipeRelative: True
+provideTools:
+    image-builder: "."
+buildScript: |
+    echo "Build image-builder"
+packageScript: |
+    echo "Package image-builder"

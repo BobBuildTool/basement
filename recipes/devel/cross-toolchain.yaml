@@ -1,6 +1,9 @@
 shared: True
 
 depends:
+    - name: devel::bob-sbom
+      use: [tools]
+
     # If AUTOCONF_BUILD == AUTOCONF_HOST then this is regular cross toolchain
     # that is executable on the build machine. Note that it will be built with
     # the host-native-toolchain!
@@ -14,6 +17,9 @@ depends:
         "$AUTOCONF_BUILD" != get-tool-env("target-toolchain", "AUTOCONF_HOST", "$AUTOCONF_BUILD")
 
 packageDepends: True
+packageTools: [bob-sbom]
+packageAuditFiles:
+    SBOM_INVENTORY: .bob-sbom.json
 packageVars: [AUTOCONF_TARGET, GCC_LIBC]
 packageScript: |
     cp -an $2/* .
@@ -26,6 +32,16 @@ packageScript: |
             cp -dl "usr/$AUTOCONF_TARGET/lib/"*.so.* usr/sysroots/$AUTOCONF_TARGET/usr/lib/
         fi
     fi
+
+    # Use the same GCC dependency as the copy above.
+    sbomInputs=(--component "$2"
+                --payload-source libstdc++ "$2" --payload-source libgomp "$2"
+                --payload-source gcc-runtime "$2")
+    if [[ -n ${GCC_LIBC:-} ]] ; then
+        libcWorkspace=${BOB_DEP_PATHS[libs::${GCC_LIBC}]}
+        sbomInputs+=(--component "$libcWorkspace" --payload-source libc "$libcWorkspace")
+    fi
+    bob-sbom collect --assembly "${sbomInputs[@]}" --output .bob-sbom.json -- "${@:2}"
 
     # Remove debug symbols of host executables. We don't care if the toolchain
     # crashes. The target architecture symbols need to be retained, though...

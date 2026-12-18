@@ -1,0 +1,19 @@
+metaEnvironment:
+    PKG_SUMMARY: "Example library used by the fixture applications"
+    PKG_VERSION: "1.0.0"
+    PKG_LICENSE: "MIT"
+checkoutSCM:
+    scm: import
+    url: ../source
+    recipeRelative: True
+buildScript: |
+    echo "Build libexample"
+multiPackage:
+    dev:
+        packageScript: |
+            echo "Package libexample-dev"
+    tgt:
+        packageScript: |
+            echo "Package libexample-tgt"
+            mkdir -p lib
+            printf '#!/bin/sh\necho libexample\n' > lib/libexample.so.1

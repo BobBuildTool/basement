@@ -1,0 +1,15 @@
+metaEnvironment:
+    PKG_CPE: "cpe:2.3:a:gnu:glibc:%PKG_VERSION%:*:*:*:*:*:*:*"
+    PKG_SUMMARY: "GNU C library"
+    PKG_VERSION: "2.41"
+    PKG_LICENSE: "LGPL-2.1-or-later"
+checkoutSCM:
+    scm: import
+    url: ../source
+    recipeRelative: True
+buildScript: |
+    echo "Build libc"
+packageScript: |
+    echo "Package libc"
+    mkdir -p lib
+    printf '#!/bin/sh\necho libc\n' > lib/libc.so.6

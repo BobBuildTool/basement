@@ -1,0 +1,14 @@
+[
+  "example-app: missing creator",
+  "example-app2: missing creator",
+  "example-notices: missing creator",
+  "example-notices: missing deployable file or logical designation",
+  "kernel: missing creator",
+  "libc: missing creator",
+  "libc-runtime: missing creator",
+  "libexample-tgt: missing creator",
+  "libstdc++: missing creator",
+  "rootfs: missing creator",
+  "rootfs: missing distributionLicense",
+  "rootfs: missing version"
+]

@@ -1,0 +1,18 @@
+metaEnvironment:
+    PKG_SUMMARY: "Linux kernel"
+    PKG_VERSION: "6.12"
+    PKG_LICENSE: "GPL-2.0-only"
+checkoutSCM:
+    scm: import
+    url: ../source
+    recipeRelative: True
+depends:
+    - name: cross-toolchain
+      use: [tools]
+buildTools: [target-toolchain]
+buildScript: |
+    echo "Build kernel"
+packageScript: |
+    echo "Package kernel"
+    mkdir -p .
+    printf '#!/bin/sh\necho kernel\n' > bzImage

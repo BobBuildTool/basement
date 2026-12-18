@@ -1,6 +1,14 @@
 inherit: [strip]
 
-buildTools: [target-toolchain]
+depends:
+    - name: devel::bob-sbom
+      use: [tools]
+buildTools: [target-toolchain, bob-sbom]
+buildAuditFiles:
+    SBOM_INVENTORY:
+        filename: .bob-sbom.json
+        if: !expr |
+            get-tool-env("target-toolchain", "TOOLCHAIN_SYSROOT", "") != ""
 buildVars: [TOOLCHAIN_SYSROOT]
 buildScript: |
     if [[ -z ${TOOLCHAIN_SYSROOT:-} ]] ; then
@@ -29,6 +37,11 @@ buildScript: |
         rsync "${OPTS[@]}" "${BOB_TOOL_PATHS[target-toolchain]}/$TOOLCHAIN_SYSROOT/" .
     }
 
+    recordSysrootPayload()
+    {
+        bob-sbom runtime "$@" --provider target-toolchain --output .bob-sbom.json
+    }
+
 multiPackage:
     # the "tgt" multipackage is provided by aliases/libs/libc.yaml
 
@@ -54,6 +67,12 @@ multiPackage:
                 "libutil*.so*" \
                 "!*"
 
+            payloads=(--payload libc)
+            if [[ -n $(find . \( -name 'libgcc_s.so.1' -o -name 'libatomic*.so*' \) -print -quit) ]] ; then
+                payloads+=(--payload gcc-runtime)
+            fi
+            recordSysrootPayload "${payloads[@]}"
+
     # uclibc flavour
     uclibc-tgt:
         buildScript: |
@@ -63,18 +82,27 @@ multiPackage:
                 "libuClibc*.so" \
                 "!*"
 
+            recordSysrootPayload --payload libc
+
     threaddb-tgt:
         buildScript: |
             copyFiles /usr/ /usr/lib/ \
                 "libthread_db*.so*" \
                 "!*"
 
+            recordSysrootPayload --payload libc
+
     stdc++-tgt:
+        metaEnvironment:
+            PKG_SUMMARY: "GNU C++ runtime library"
+            PKG_LICENSE: "GPL-3.0-or-later WITH GCC-exception-3.1"
         buildScript: |
             copyFiles /usr/ /usr/lib/ \
                 "!*.py" \
                 "libstdc++.so.*" \
                 "!*"
+
+            recordSysrootPayload --payload libstdc++
 
     openmp-tgt:
         buildScript: |
@@ -82,6 +110,8 @@ multiPackage:
                 "!*.py" \
                 "libgomp.so.*" \
                 "!*"
+
+            recordSysrootPayload --payload libgomp
 
     bin:
         depends:
@@ -91,6 +121,8 @@ multiPackage:
             copyFiles /usr/ /usr/bin/ "/usr/bin/***" \
                 /usr/sbin/ "/usr/sbin/***" \
                 "!*"
+
+            recordSysrootPayload --payload libc --component-type application
         provideDeps: [ "*-tgt" ]
 
     l10n:
@@ -98,6 +130,8 @@ multiPackage:
             copyFiles /usr/ /usr/share/ \
                 "/usr/share/locale/***" \
                 "!*"
+
+            recordSysrootPayload --payload libc --component-type data
 
     locales:
         depends:
@@ -109,6 +143,8 @@ multiPackage:
             copyFiles /usr/ /usr/share/ \
                 "/usr/share/i18n/***" \
                 "!*"
+
+            recordSysrootPayload --payload libc --component-type data
         provideDeps: [ "*" ]
 
 packageScript: |
